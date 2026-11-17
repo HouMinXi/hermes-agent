@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -160,8 +161,38 @@ def _request_with(url: str, accept: str, token: str | None) -> str:
         return response.read(2 * 1024 * 1024).decode("utf-8-sig").strip()
 
 
+def _probe_timeout(config: dict) -> float:
+    """Seconds for the git ls-remote probe. ``updates.probe_timeout`` overrides the 10s default.
+
+    A slow link to the remote (a distant mirror, a high-latency VPN) can take longer than 10s
+    to advertise refs. The value is clamped to 1..120 so a bad config cannot disable the bound
+    or hang the check.
+    """
+    updates = config.get("updates")
+    if not isinstance(updates, dict):
+        # A hand-edited ``updates: true`` still parses as YAML; the config loader only
+        # checks the top level, so guard the shape here instead of raising mid-check.
+        logger.debug("updates=%r is not a mapping; using a 10s probe timeout", updates)
+        return 10.0
+    raw = updates.get("probe_timeout")
+    if isinstance(raw, (bool, bytes)):
+        # YAML `true` coerces to 1.0 and would silently mean a one-second timeout;
+        # `!!binary` coerces too. Neither shape should pick a timeout.
+        logger.debug("updates.probe_timeout=%r is a boolean or bytes; using 10s", raw)
+        return 10.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        logger.debug("updates.probe_timeout=%r is not a number; using 10s", raw)
+        return 10.0
+    if not math.isfinite(value):
+        logger.debug("updates.probe_timeout=%r is not finite; using 10s", raw)
+        return 10.0
+    return min(120.0, max(1.0, value))
+
+
 def _branch_tip(repository: str | None, branch: str, root: Path, git: str,
-                remote: str = "origin") -> tuple[str | None, bool, str | None]:
+                remote: str = "origin", timeout: float = 10) -> tuple[str | None, bool, str | None]:
     """``(sha, missing, failure)``: ``missing`` only on a confirmed empty advertisement;
     ``failure`` names why no tip could be read, for the user-facing message."""
     # A successful empty ref advertisement alone proves a branch was deleted.
@@ -183,7 +214,7 @@ def _branch_tip(repository: str | None, branch: str, root: Path, git: str,
             return None, False, failure
     try:
         result = remote_git_run([git, "ls-remote", "--exit-code", "--heads", remote, f"refs/heads/{branch}"],
-                                cwd=root, timeout=10)
+                                cwd=root, timeout=timeout)
     except OSError:
         result = None
     if result is None:
@@ -533,11 +564,11 @@ def _behind_count(co: _Checkout, target: str) -> tuple[int, list[dict]]:
 
 
 def _check_branch(result: dict, co: _Checkout, selected_branch: str, *,
-                  heal: Optional[tuple[Path, dict]]) -> None:
+                  heal: Optional[tuple[Path, dict]], timeout: float = 10) -> None:
     """Compare the checkout with ``selected_branch``'s remote tip, falling back to main if it was deleted."""
     result["branch"] = selected_branch
     remote = _branch_remote(co, selected_branch)
-    target, missing, failure = _branch_tip(co.repository, selected_branch, co.root, co.git, remote)
+    target, missing, failure = _branch_tip(co.repository, selected_branch, co.root, co.git, remote, timeout)
     reason = _unhealable_reason(co, selected_branch) if missing and selected_branch != "main" else None
     if reason:
         detail = ("has never been pushed" if reason == "never-pushed"
@@ -549,7 +580,7 @@ def _check_branch(result: dict, co: _Checkout, selected_branch: str, *,
         result["branch"] = "main"
         if heal:
             _heal_deleted_branch(*heal)
-        target, _, failure = _branch_tip(co.repository, "main", co.root, co.git, remote if co.embedded else "origin")
+        target, _, failure = _branch_tip(co.repository, "main", co.root, co.git, remote if co.embedded else "origin", timeout)
     if target is None:
         result.update(error="fetch-failed",
                       message=f"Could not resolve the remote branch tip: {failure}" if failure
@@ -621,7 +652,8 @@ def check_for_updates(*, install_root: Path | None = None, home: Path | None = N
         # Only a Desktop-configured branch the caller did not override is healed.
         heal = branch_config_path and not branch and configured_branch == selected_branch
         _check_branch(result, co, selected_branch,
-                      heal=(branch_config_path, desktop_config) if heal else None)
+                      heal=(branch_config_path, desktop_config) if heal else None,
+                      timeout=_probe_timeout(config))
     _write_cache(cache_file, identity, now, result)
     if result.get("channel"):
         _hold_refused_release(result, co, home)

@@ -2294,6 +2294,9 @@ DEFAULT_CONFIG = {
     "updates": {
         # Passive version/banner checks only; explicit `hermes update --check` remains enabled.
         "check": True,
+        # Seconds the passive check waits for `git ls-remote` to advertise refs. Raise it on a
+        # slow link to a distant mirror; clamped to 1..120, non-numeric values fall back to 10.
+        "probe_timeout": 10,
         # Pre-update backup. quick = snapshot small critical state (pairing JSONs, cron jobs,
         # config.yaml, .env, auth.json, profile DBs) into <HERMES_HOME>/state-snapshots/, skipping
         # files >1 GiB; restore via ``/snapshot``. full = quick PLUS a ``hermes backup`` zip in

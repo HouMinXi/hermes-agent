@@ -46,3 +46,41 @@ def test_release_channel_never_compares_main_or_reuses_main_cache(tmp_path, monk
     label = banner.format_banner_version_label()
     assert channel in label
     assert "upstream" not in label
+
+
+def test_deferred_notice_waits_for_the_configured_probe(monkeypatch):
+    """A probe_timeout above the old fixed 30s window would drop the deferred notice."""
+    from hermes_cli import banner, config
+
+    monkeypatch.setattr(config, "load_config", lambda: {"updates": {"probe_timeout": 90}})
+    monkeypatch.setattr(banner, "_deferred_update_notice_started", False)
+    waited = {}
+
+    class Done:
+        def wait(self, timeout=None):
+            waited["timeout"] = timeout
+            return False
+
+    monkeypatch.setattr(banner, "_update_check_done", Done())
+    spawned = {}
+    monkeypatch.setattr(banner, "_daemon", lambda name, fn: spawned.setdefault("fn", fn))
+    banner._defer_update_notice()
+    spawned["fn"]()
+    assert waited["timeout"] == 95.0
+
+
+def test_update_notice_wait_clamps_with_the_probe(monkeypatch):
+    from hermes_cli import banner, config
+
+    monkeypatch.setattr(config, "load_config", lambda: {"updates": {"probe_timeout": 0}})
+    assert banner._update_notice_wait() == 6.0
+
+
+def test_update_notice_wait_falls_back_when_config_is_unreadable(monkeypatch):
+    from hermes_cli import banner, config
+
+    def boom():
+        raise RuntimeError("config unavailable")
+
+    monkeypatch.setattr(config, "load_config", boom)
+    assert banner._update_notice_wait() == 30.0

@@ -349,7 +349,22 @@ def _render_markup_to_ansi(markup: str) -> str:
     return buf.getvalue().rstrip("\n")
 
 
-def _defer_update_notice(max_wait: float = 30.0) -> None:
+def _update_notice_wait() -> float:
+    """How long the deferred notice waits for the passive probe.
+
+    ``updates.probe_timeout`` lets a slow link take up to 120s; a fixed 30s wait would
+    drop the notice for any configuration above that, so follow the configured value
+    and add a margin for the surrounding comparison work.
+    """
+    try:
+        from hermes_cli.config import load_config
+
+        return source_check._probe_timeout(load_config() or {}) + 5.0
+    except Exception:
+        return 30.0
+
+
+def _defer_update_notice(max_wait: float | None = None) -> None:
     """Print the update warning once the prefetched check completes (at most once per process).
 
     Used when the banner rendered before the update prefetch finished so startup never blocks on
@@ -360,6 +375,8 @@ def _defer_update_notice(max_wait: float = 30.0) -> None:
     if _deferred_update_notice_started:
         return
     _deferred_update_notice_started = True
+    if max_wait is None:
+        max_wait = _update_notice_wait()
 
     def _wait_and_print() -> None:
         if _update_check_done.wait(timeout=max_wait) and _update_result:

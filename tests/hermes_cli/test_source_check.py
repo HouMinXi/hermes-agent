@@ -489,6 +489,44 @@ def test_embedded_revision_keeps_https_ref_advertisement_recovery(installation, 
     assert probes[0][1]["env"]["GIT_TERMINAL_PROMPT"] == "0"
 
 
+def test_probe_timeout_config_reaches_the_ls_remote_probe(installation, monkeypatch):
+    from hermes_cli.source_check import check_for_updates
+    _root, _linked, home, _base, head, responses, _requests, _git = installation
+    monkeypatch.setenv("HERMES_REVISION", head)
+    monkeypatch.setattr("hermes_cli.config.get_project_root", lambda: home)
+    monkeypatch.setattr("hermes_cli.config.detect_install_method", lambda root: "nix")
+    (home / "config.yaml").write_text("updates: {probe_timeout: 30}")
+    responses[MAIN_CHANNEL] = (200, source_channel("main", "NousResearch/hermes-agent"))
+    seen = []
+
+    def advertise(args, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return subprocess.CompletedProcess(args, 0, head + "\trefs/heads/main\n", "")
+
+    monkeypatch.setattr("hermes_cli._subprocess_compat.bounded_probe_run", advertise)
+    assert check_for_updates(home=home)["behind"] == 0
+    assert seen == [30.0]
+
+
+def test_probe_timeout_rejects_values_outside_bounds(installation, monkeypatch):
+    from hermes_cli.source_check import check_for_updates
+    _root, _linked, home, _base, head, responses, _requests, _git = installation
+    monkeypatch.setenv("HERMES_REVISION", head)
+    monkeypatch.setattr("hermes_cli.config.get_project_root", lambda: home)
+    monkeypatch.setattr("hermes_cli.config.detect_install_method", lambda root: "nix")
+    (home / "config.yaml").write_text("updates: {probe_timeout: 9999}")
+    responses[MAIN_CHANNEL] = (200, source_channel("main", "NousResearch/hermes-agent"))
+    seen = []
+
+    def advertise(args, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return subprocess.CompletedProcess(args, 0, head + "\trefs/heads/main\n", "")
+
+    monkeypatch.setattr("hermes_cli._subprocess_compat.bounded_probe_run", advertise)
+    check_for_updates(home=home)
+    assert seen == [120.0]
+
+
 def test_malformed_optional_changelog_and_cache_do_not_hide_the_update(installation):
     from hermes_cli.source_check import check_for_updates
     root, _linked, home, _base, head, responses, requests, _git = installation
@@ -813,3 +851,115 @@ def test_unknown_runtime_verdict_expires_but_definite_verdict_does_not(installat
     clock[0] += 10 * source_check._UPDATE_CHECK_CACHE_SECONDS
     assert check() is not runtime
     assert requests == seen
+
+
+def test_probe_timeout_falls_back_on_unrepresentable_values():
+    """A YAML integer past float range raises OverflowError; it must not escape."""
+    from hermes_cli.source_check import _probe_timeout
+
+    assert _probe_timeout({"updates": {"probe_timeout": 10 ** 400}}) == 10.0
+
+
+def test_probe_timeout_falls_back_on_non_finite_values():
+    """NaN would clamp to the 1s floor, which is worse than the default; use the default."""
+    from hermes_cli.source_check import _probe_timeout
+
+    assert _probe_timeout({"updates": {"probe_timeout": float("nan")}}) == 10.0
+    assert _probe_timeout({"updates": {"probe_timeout": float("inf")}}) == 10.0
+
+
+def test_probe_timeout_clamps_both_bounds():
+    """Both ends of 1..120 are enforced; dropping either side of the clamp fails here."""
+    from hermes_cli.source_check import _probe_timeout
+
+    assert _probe_timeout({"updates": {"probe_timeout": 1}}) == 1.0
+    assert _probe_timeout({"updates": {"probe_timeout": 0}}) == 1.0
+    assert _probe_timeout({"updates": {"probe_timeout": -5}}) == 1.0
+    assert _probe_timeout({"updates": {"probe_timeout": 0.5}}) == 1.0
+    assert _probe_timeout({"updates": {"probe_timeout": "0"}}) == 1.0
+    assert _probe_timeout({"updates": {"probe_timeout": 120}}) == 120.0
+    assert _probe_timeout({"updates": {"probe_timeout": 9999}}) == 120.0
+
+
+def test_probe_timeout_defaults_when_absent():
+    from hermes_cli.source_check import _probe_timeout
+
+    assert _probe_timeout({}) == 10.0
+    assert _probe_timeout({"updates": None}) == 10.0
+    assert _probe_timeout({"updates": {}}) == 10.0
+
+
+def test_probe_timeout_defaults_on_malformed_values():
+    """Every shape a hand-edited config.yaml can produce must fall back, not raise."""
+    from hermes_cli.source_check import _probe_timeout
+
+    for raw in ("not a number", None, True, False, [], {}):
+        assert _probe_timeout({"updates": {"probe_timeout": raw}}) == 10.0, raw
+
+
+def test_probe_timeout_survives_non_mapping_updates():
+    """``updates: true`` parses as YAML and the loader only checks the top level."""
+    from hermes_cli.source_check import _probe_timeout
+
+    assert _probe_timeout({"updates": True}) == 10.0
+    assert _probe_timeout({"updates": [1, 2]}) == 10.0
+    assert _probe_timeout({"updates": "yes"}) == 10.0
+
+
+def test_probe_timeout_rejects_bytes():
+    """`!!binary` in YAML parses to bytes; float() would accept b'12' and mean 12s."""
+    from hermes_cli.source_check import _probe_timeout
+
+    assert _probe_timeout({"updates": {"probe_timeout": b"12"}}) == 10.0
+
+
+def test_remote_git_run_stops_a_slow_probe_at_the_timeout(tmp_path):
+    """The timeout has to stop git itself and every descendant it started.
+
+    The stand-in forks ``sleep`` instead of exec'ing it, so a plain ``kill`` of the direct
+    child would leave the sleeper running. A zombie counts as gone: it still answers
+    ``os.kill(pid, 0)`` until its new parent reaps it.
+    """
+    import os
+    import time
+
+    import pytest
+
+    if os.name != "posix":
+        pytest.skip("needs a POSIX shell script as the git stand-in")
+
+    from hermes_cli._subprocess_compat import posix_is_zombie
+    from hermes_cli.source_check import remote_git_run
+    from tests.waiting import wait_until
+
+    def alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return not posix_is_zombie(pid)
+
+    pidfile = tmp_path / "child.pid"
+    slow = tmp_path / "slow-git"
+    slow.write_text(
+        "#!/bin/sh\n"
+        "sleep 300 &\n"
+        f'echo "$!" > "{pidfile}"\n'
+        "sleep 300\n"
+    )
+    slow.chmod(0o755)
+    start = time.monotonic()
+    result = remote_git_run([str(slow), "ls-remote"], cwd=tmp_path, timeout=1)
+    elapsed = time.monotonic() - start
+    assert result is None
+    assert elapsed < 5, f"probe ran {elapsed:.1f}s past a 1s timeout"
+
+    wait_until(lambda: pidfile.exists() and pidfile.read_text().strip(), timeout=5.0,
+               what="the stand-in to write its descendant pid")
+    child = int(pidfile.read_text().strip())
+    try:
+        wait_until(lambda: not alive(child), timeout=3.0,
+                   what=f"descendant {child} to die with the probe")
+    finally:
+        if alive(child):  # do not leave a 300s sleeper behind when this fails
+            os.kill(child, 9)
