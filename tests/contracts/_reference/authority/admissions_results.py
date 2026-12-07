@@ -38,6 +38,16 @@ def _reanchor(messages: list[Any], user_message: Any) -> int:
     return fallback
 
 
+def _drop_prior_tool_output(messages: list[Any], user_message: Any) -> list[Any]:
+    """Blank tool output from turns before the current one, only on an exact boundary."""
+    anchor = _reanchor(messages, user_message)
+    if not (anchor >= 0 and isinstance(messages[anchor], dict) and messages[anchor].get("content") == user_message):
+        return messages
+    return [{**msg, "content": "(earlier tool output omitted)"}
+            if i < anchor and isinstance(msg, dict) and msg.get("role") == "tool" else msg
+            for i, msg in enumerate(messages)]
+
+
 def compact_result(result: Mapping[str, Any], *, user_message: Any = None) -> dict[str, Any]:
     """Keep replay and accounting data and this turn's output, never cumulative history."""
     out = dict(result)
@@ -56,6 +66,8 @@ def compact_result(result: Mapping[str, Any], *, user_message: Any = None) -> di
             value["_turn_user_row"] = {k: messages[anchor][k] for k in ("role", "content", "api_content")}
         value["_messages_are_turn_suffix"] = True
         value.pop("current_turn_user_idx", None)
+    elif isinstance(messages, list) and not value.get("_messages_are_turn_suffix"):
+        value["messages"] = _drop_prior_tool_output(messages, user_message)
     out["result"] = value
     return out
 

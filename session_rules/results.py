@@ -51,6 +51,25 @@ def reanchor_current_turn_user_idx(messages: list[Any], user_message: Any) -> in
     return fallback
 
 
+def _drop_prior_tool_output(messages, user_message):
+    """Blank tool output from turns before the current one, only when the current
+    turn is located exactly.
+
+    The current turn's tool rows are replayed to the client when the turn
+    settles, so they stay verbatim. Earlier turns' tool output is a copy of
+    rows the transcript already stores. The boundary is the last user row whose
+    content is exactly this turn's text. When nothing matches exactly the
+    boundary is a guess, and guessing must not erase this turn's tool output.
+    """
+    anchor = reanchor_current_turn_user_idx(messages, user_message)
+    if not (anchor >= 0 and isinstance(messages[anchor], dict)
+            and messages[anchor].get('content') == user_message):
+        return messages
+    return [{**msg, 'content': '(earlier tool output omitted)'}
+            if i < anchor and isinstance(msg, dict) and msg.get('role') == 'tool' else msg
+            for i, msg in enumerate(messages)]
+
+
 def compact_result(result, *, user_message=None):
     """Retain replay/accounting and current-turn API output, never cumulative history."""
     result = dict(result)
@@ -81,5 +100,11 @@ def compact_result(result, *, user_message=None):
             # Consumers must not infer a new boundary from them after the real anchor is gone.
             value['_messages_are_turn_suffix'] = True
             value.pop('current_turn_user_idx', None)
+        else:
+            # Already a turn suffix: the current user row was cut away on the first pass, so a
+            # second compaction (settlement stores what prepare_result already compacted) must not
+            # guess a new boundary inside it. A later user row there is a nudge, not an old turn.
+            if not value.get('_messages_are_turn_suffix'):
+                value['messages'] = _drop_prior_tool_output(messages, user_message)
     result['result'] = value
     return result
